@@ -1,40 +1,41 @@
-# SuperLyricX Plugin Template
+# 椒盐音乐 SuperLyricX 插件 (`com.yz.slx.saltplayer`)
 
-Official `.slxp` plugin development template for [SuperLyricX](https://github.com/HChenX/SuperLyricX).
+基于 [SuperLyricX Plugin API](https://github.com/HChenX/SuperLyricX) 与 [SuperLyricX-Plugin-Template](https://github.com/HChenX/SuperLyricX-Plugin-Template) 构建的椒盐音乐（`com.salt.music`）歌词插件，歌词获取方式移植自 SuperLyric 的 Salt 提供者。
 
-## Core Principles
+## 歌词获取方式
 
-- **Unified HookTool 4.0 Toolchain**: Write hooks directly using `HookTool 4.0` DSL (`hook(...) { method(...) { before/after } }`, `Reflect.*`, `HookFactory`) — **no DexKit wrapper required** for unobfuscated classes! Use `context.dexKit` ONLY when locating obfuscated descriptors, then still hook via HookTool 4.0.
-- **Strict Kind Boundaries & Decoupled `APP_HOOK` Auto-Hold**:
-  - **`APP_HOOK`**: Runs only inside target music app processes (`entries.resolver` is disallowed). Pure `APP_HOOK` plugins can declare `appHookPolicy` in `slxp-plugin-manifest.json` (and/or call `context.bridge.setAutoHoldPolicy(...)` dynamically) so SuperLyricX holds its built-in online/audio search on track switch without needing a companion `RESOLVER` class.
-  - **`RESOLVER`**: Runs only inside SuperLyricX's isolated `:plugin` process with zero LSPosed scopes (`entries.appHook`, `appHookPolicy`, and hook-only permissions `HOOK_TARGET_APP` / `DEXKIT` are strictly forbidden).
-  - **`HYBRID`**: Use when a plugin combines lightweight in-app hooks with an isolated `:plugin` resolver — `AppHookPlugin` can forward extracted song IDs/tokens to its own `LyricResolverPlugin.onAppHookMessage(...)` via `context.bridge.sendToResolver(...)` (authenticated and relayed by `system_server`) so network fetches run outside the target music app.
-- **Explicit Scope Declaration**: Every plugin (both `APP_HOOK`/`HYBRID` and `RESOLVER`) **must** declare non-empty `targetPackages` in `slxp-plugin-manifest.json`.
-  - For `APP_HOOK`/`HYBRID`: list concrete music app packages; SuperLyricX proactively prompts the user and uses libxposed 102 `requestScope` on install/enable, and automatically calls `removeScope` (reference-counted) on disable/uninstall.
-  - For `RESOLVER`: list concrete packages or `["*"]`; SuperLyricX checks conflicts without requesting LSPosed hook scopes.
-- **Organic Engine Interaction & Single Publisher**: Plugins never publish directly to `SuperLyricApi` v3/v4. Plugins submit lyrics (`submitLyric`/`submitRawLyric`), hold tracks (`holdTrack`), borrow core online lookup (`fetchOnlineLyrics`), opt into core offset calibration, or delegate back to core (`Proceed`/`releaseToCore`), while SuperLyricX arbitrates and remains the sole publisher.
-- **Zero-PR Organization Publishing**: Submit a one-time onboarding issue at [SuperLyricX-Plugins/submission](https://github.com/SuperLyricX-Plugins/submission) to receive your dedicated repository `SuperLyricX-Plugins/<plugin-id>` with `maintain` permissions. Every GitHub Release containing a `.slxp` asset is indexed automatically!
+| 步骤 | 实现位置 | 说明 |
+|---|---|---|
+| 定位歌词文档类 | `SaltAnchors.kt` | DexKit 按 `toString` 锚点 `LyricsDocument(sourceText=` 查找可能被混淆的 `LyricsDocument`，结果按应用版本缓存 |
+| 读取原始歌词 | `SaltAnchors.kt` | Hook `com.salt.music.service.MusicController` 的 `(LyricsDocument, String) void` 歌词设置入口，反射读取 `sourceText` 字段（单字段直接取；多字段先按字段名 `sourceText`，否则按 `toString` 锚点惰性匹配） |
+| 获取真实曲目信息 | `SaltAnchors.kt` | Hook `MusicController` 中 `static void (..., Song, long, long, Long, ...)` 回调，从 `com.salt.music.data.entry.Song` 读取 `getId/getTitle/getArtist/getAlbum/getDuration` |
+| 提交歌词 | `SaltPlayerAppHookPlugin.kt` | 切歌时 `holdTrack` 短暂挂起核心；收到 `sourceText` 后在后台用宿主解析器解析（`LyricFormatHint.AUTO`），以真实 `Song` 元数据 `submitLyric` |
+| 回退核心 | `SaltPlayerAppHookPlugin.kt` | 解析失败或提交重试耗尽时 `releaseToCore`，附带清洗后的 `TrackOverride`，避免被蓝牙歌词污染的 `MediaMetadata` 影响核心在线搜索 |
 
-## Quick Start
+椒盐音乐开启蓝牙歌词后会把 `MediaMetadata` 的标题/歌手写成当前歌词行或 `歌手 - 曲名`，因此插件不使用宿主媒体元数据，而是始终以 `Song` 字段为准。
 
-1. Request your org repository via [SuperLyricX-Plugins/submission](https://github.com/SuperLyricX-Plugins/submission) (or click **Use this template** for local experiments).
-2. Edit `slxp-plugin-manifest.json` (`id` must match your org repo name, e.g., `com.example.slx.applemusic`, and declare non-empty `targetPackages`).
-3. Implement `AppHookPlugin` (with HookTool 4.0 DSL) and/or `LyricResolverPlugin` under `src/main/kotlin/`.
-4. Build your `.slxp` package:
+## 设置项
+
+| key | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `fallback_to_core` | BOOLEAN | `true` | 未获取到歌词时回退 SuperLyricX 核心在线搜索与音频识别 |
+| `merge_core_translation` | BOOLEAN | `false` | Hook 歌词缺少译文时调用核心在线接口并合并译文 |
+| `enable_core_calibration` | BOOLEAN | `false` | 启用核心音频/蓝牙时间偏移校准 |
+| `hook_hold_timeout_ms` | INT | `3500` | 切歌时挂起核心等待宿主歌词回调的最长时间（500~10000 ms） |
+
+## 构建
 
 ```bash
 ./gradlew packageSlxp
 ```
 
-The output `.slxp` archive and `.sha256` checksum are written to `build/outputs/slxp/`.
+产物位于 `build/outputs/slxp/`：
 
-5. Test locally in SuperLyricX via **Plugins -> Top-right `+` (Import `.slxp`)**.
-6. Push a Git tag (e.g. `git tag v1.0.0 && git push --tags`) to publish your GitHub Release — `SuperLyricX-Plugins/submission` automatically validates and updates `index.json`!
+- `com.yz.slx.saltplayer-v1.0.0.slxp`
+- `com.yz.slx.saltplayer-v1.0.0.slxp.sha256`
 
-## License & Automatic Copyright Headers
+在 SuperLyricX 中点击 **插件 -> 右上角 `+`（导入本地 `.slxp`）** 即可安装测试。
 
-- This template repository is licensed under the **[MIT License](./LICENSE)**.
-- Plugins created from this template are free to use any open-source license you prefer (MIT, Apache-2.0, GPL-3.0, etc.) — update `LICENSE` and `defaultTemplateLicenseHeader` in `build.gradle.kts` accordingly.
-- Automatic copyright header tasks are built in:
-  - `./gradlew applyLicenseHeaders` — inserts or updates the SPDX copyright header across all `.kt`/`.java` files under `src/`.
-  - `./gradlew checkLicenseHeaders` — verifies all source files carry the expected header (also runs as part of `./gradlew check`).
+## License
+
+[MIT License](./LICENSE)

@@ -11,7 +11,7 @@ plugins {
 }
 
 android {
-    namespace = "com.example.slx.sample"
+    namespace = "com.yz.slx.saltplayer"
     compileSdk = 36
 
     defaultConfig {
@@ -37,9 +37,8 @@ dependencies {
     compileOnly("io.github.libxposed:api:102.0.0")
     compileOnly("org.luckypray:dexkit:2.3.1")
 
-    // Add pure-JVM libraries to BOTH `implementation` and `slxpBundle` if you want them packed into classes.dex:
-    // implementation("...")
-    // slxpBundle("...")
+    // The current host keeps Kotlin stdlib and exposes it to plugins, so no runtime library is
+    // bundled into classes.dex.
 }
 
 abstract class PackageSlxpTask : DefaultTask() {
