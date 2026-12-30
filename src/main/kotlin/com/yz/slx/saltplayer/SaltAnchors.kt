@@ -10,6 +10,7 @@ package com.yz.slx.saltplayer
 
 import com.hchen.hooktool.kt.argOrNull
 import com.hchen.hooktool.kt.hook
+import com.hchen.hooktool.kt.thisAs
 import com.hchen.hooktool.reflect.Reflect
 import com.hchen.superlyricx.plugin.api.AppHookContext
 import com.hchen.superlyricx.plugin.api.TrackOverride
@@ -53,10 +54,20 @@ internal data class SaltSongMeta(
 /**
  * Salt Player (`com.salt.music`) hook anchors, ported from SuperLyric's `SaltAnchors`.
  *
- * Hooks two stable entry points on `MusicController`:
- * - `(LyricsDocument, String) void`: reads the raw `sourceText` field of the document, which is
- *   the host's untouched lyric text (before verbatim token trimming).
- * - `static void (..., Song, long, long, Long, ...)`: captures real title/artist/album/duration.
+ * Hooks three entry points:
+ * - `(LyricsDocument, String) void` on `MusicController`: reads the raw `sourceText` field of
+ *   the document, which is the host's untouched lyric text (before verbatim token trimming).
+ * - `static void (..., Song, long, long, Long, ...)` on `MusicController`: the host's
+ *   "song changed" coalesce handler. It captures real title/artist/album/duration, but it is
+ *   gated by Salt's internal ready/transition flags and can silently drop calls, so it is only
+ *   an early notification.
+ * - The write methods of Salt's own current-song `MutableStateFlow` (`MusicController` holds a
+ *   static `StateFlow<Song?>`): Salt updates that flow on every actual track change (new song
+ *   starts in the audio pipeline, or same-song metadata refresh) and it is the state the rest of
+ *   the app reads. Hooking its setter/compare-and-set gives an authoritative, un-gated signal.
+ *
+ * All obfuscated names are resolved structurally at runtime; the flow object is located by
+ * reading each candidate static StateFlow and checking whether its value is a `Song`.
  *
  * `LyricsDocument` may be obfuscated, so it is located through DexKit using its `toString`
  * anchor `LyricsDocument(sourceText=`.
@@ -75,6 +86,18 @@ internal class SaltAnchors(
 
     @Volatile
     private var sourceField: Field? = null
+
+    /** The app's `MutableStateFlow<Song?>` holding the current track (obfuscated type). */
+    @Volatile
+    private var songFlow: Any? = null
+
+    @Volatile
+    private var songFlowHooked = false
+
+    @Volatile
+    private var songClass: Class<*>? = null
+
+    private val songFlowLock = Any()
 
     fun install(): Boolean {
         val documentClass = locateDocumentClass() ?: return false
@@ -99,6 +122,19 @@ internal class SaltAnchors(
 
         installSongProbe(controllerClass)
         return true
+    }
+
+    /**
+     * Reads the host's current `Song` straight from Salt's current-song StateFlow.
+     *
+     * Safe to call from any thread and at any time; returns null until the flow is resolved
+     * (it can only be identified once it holds a `Song`, i.e. after the first track is set).
+     */
+    fun currentSong(): SaltSongMeta? {
+        val flow = songFlow ?: resolveSongFlow() ?: return null
+        val value = readFlowValue(flow) ?: return null
+        if (!isSongInstance(value)) return null
+        return toMeta(value)
     }
 
     private fun locateDocumentClass(): Class<*>? {
@@ -163,6 +199,9 @@ internal class SaltAnchors(
                 val sourceText = (field.get(document) as? String)?.trim().orEmpty()
                 if (sourceText.isEmpty()) return@after
                 val songId = argOrNull<String>(1)?.trim().orEmpty()
+                // By the time lyrics are assigned the current-song flow already holds the
+                // track, so this is a reliable moment to (late-)resolve and hook it.
+                anchors.resolveSongFlow()
                 anchors.listener.onLyrics(sourceText, songId)
             }
         }
@@ -224,21 +263,155 @@ internal class SaltAnchors(
     }
 
     private fun reportSong(song: Any) {
-        val songId = callString(song, "getId")
-        if (songId.isEmpty()) {
+        val meta = toMeta(song)
+        if (meta == null) {
             logger.w("Song.getId() unavailable; skipping track info for this callback")
             return
         }
-        listener.onSong(
-            SaltSongMeta(
-                songId = songId,
-                title = callString(song, "getTitle"),
-                artist = callString(song, "getArtist"),
-                album = callString(song, "getAlbum"),
-                durationMs = callLong(song, "getDuration"),
-            ),
+        listener.onSong(meta)
+        if (songFlow == null) resolveSongFlow()
+    }
+
+    private fun toMeta(song: Any): SaltSongMeta? {
+        val songId = callString(song, "getId")
+        if (songId.isEmpty()) return null
+        return SaltSongMeta(
+            songId = songId,
+            title = callString(song, "getTitle"),
+            artist = callString(song, "getArtist"),
+            album = callString(song, "getAlbum"),
+            durationMs = callLong(song, "getDuration"),
         )
     }
+
+    // ---------------------------------------------------------------------------------------
+    // Current-song StateFlow hook
+    // ---------------------------------------------------------------------------------------
+
+    /**
+     * Locates Salt's mutable current-song StateFlow on `MusicController` by structure: a static
+     * field whose type behaves like Kotlin's `MutableStateFlow` (`getValue()`, a `(Object)V`
+     * setter and a `(Object, Object)Z` compare-and-set) and whose current value is a `Song`.
+     * Once found, hooks its write methods so every current-track change is reported.
+     */
+    private fun resolveSongFlow(): Any? {
+        songFlow?.let { return it }
+        return synchronized(songFlowLock) {
+            songFlow ?: runCatching { findAndHookSongFlow() }
+                .onFailure { logger.w("Current-song StateFlow lookup failed", it) }
+                .getOrNull()
+        }
+    }
+
+    private fun findAndHookSongFlow(): Any? {
+        val controller = loadClass(CONTROLLER_CLASS) ?: return null
+        val resolvedSongClass = resolveSongClass() ?: return null
+        for (field in controller.declaredFields) {
+            if (!Modifier.isStatic(field.modifiers)) continue
+            val type = field.type
+            if (!isMutableStateFlowType(type)) continue
+            field.isAccessible = true
+            val instance = runCatching { field.get(null) }.getOrNull() ?: continue
+            val value = readFlowValue(instance)
+            if (value == null || !resolvedSongClass.isInstance(value)) continue
+            songFlow = instance
+            logger.i("Resolved current-song StateFlow: ${controller.name}.${field.name} (${type.name})")
+            hookSongFlow(type)
+            return instance
+        }
+        return null
+    }
+
+    private fun isMutableStateFlowType(type: Class<*>): Boolean {
+        val hasGetter = type.methods.any { method ->
+            method.name == "getValue" &&
+                method.parameterTypes.isEmpty() &&
+                method.returnType == Any::class.java
+        }
+        if (!hasGetter) return false
+        val declared = type.declaredMethods
+        val hasSetter = declared.any { isSetterLike(it) }
+        val hasCas = declared.any { isCasLike(it) }
+        return hasSetter && hasCas
+    }
+
+    private fun isSetterLike(method: Method): Boolean =
+        method.parameterTypes.size == 1 &&
+            method.parameterTypes[0] == Any::class.java &&
+            method.returnType == Void.TYPE
+
+    private fun isCasLike(method: Method): Boolean =
+        method.parameterTypes.size == 2 &&
+            method.parameterTypes[0] == Any::class.java &&
+            method.parameterTypes[1] == Any::class.java &&
+            (method.returnType == Boolean::class.javaPrimitiveType ||
+                method.returnType == Boolean::class.javaObjectType)
+
+    private fun hookSongFlow(type: Class<*>) {
+        synchronized(songFlowLock) {
+            if (songFlowHooked) return
+            songFlowHooked = true
+        }
+        runCatching {
+            var hooked = 0
+            for (method in type.declaredMethods) {
+                val newValueIndex = when {
+                    isSetterLike(method) -> 0
+                    isCasLike(method) -> 1
+                    else -> continue
+                }
+                method.isAccessible = true
+                hook(method) {
+                    after {
+                        try {
+                            val receiver: Any? = thisAs<Any>()
+                            if (receiver == null || receiver !== anchors.songFlow) return@after
+                            val candidate = argOrNull<Any>(newValueIndex) ?: return@after
+                            if (!anchors.isSongInstance(candidate)) return@after
+                            val candidateId = anchors.callString(candidate, "getId")
+                            if (candidateId.isEmpty()) return@after
+                            // A failed compare-and-set leaves the previous track in the flow;
+                            // only report when the flow actually holds this song now.
+                            val current = anchors.readFlowValue(receiver) ?: return@after
+                            if (!anchors.isSongInstance(current)) return@after
+                            if (anchors.callString(current, "getId") != candidateId) return@after
+                            anchors.reportSong(candidate)
+                        } catch (ignored: Throwable) {
+                            // Never let a bad flow write break the host app.
+                        }
+                    }
+                }
+                hooked++
+            }
+            if (hooked == 0) {
+                logger.w("No StateFlow write method found on ${type.name}; current-song hook not installed")
+            } else {
+                logger.i("Hooked $hooked current-song StateFlow writer(s) on ${type.name}")
+            }
+        }.onFailure { logger.w("Hooking current-song StateFlow failed", it) }
+    }
+
+    private fun readFlowValue(flow: Any): Any? = runCatching {
+        val getter = flow.javaClass.methods.firstOrNull { method ->
+            method.name == "getValue" && method.parameterTypes.isEmpty()
+        } ?: return null
+        getter.isAccessible = true
+        getter.invoke(flow)
+    }.getOrNull()
+
+    private fun resolveSongClass(): Class<*>? {
+        songClass?.let { return it }
+        val loaded = loadClass(SONG_CLASS) ?: return null
+        songClass = loaded
+        return loaded
+    }
+
+    private fun isSongInstance(value: Any): Boolean =
+        resolveSongClass()?.isInstance(value) == true
+
+    // ---------------------------------------------------------------------------------------
+    // Reflection helpers
+    // ---------------------------------------------------------------------------------------
 
     private fun findSourceTextField(stringFields: List<Field>): Field? {
         if (stringFields.size == 1) return stringFields.first()

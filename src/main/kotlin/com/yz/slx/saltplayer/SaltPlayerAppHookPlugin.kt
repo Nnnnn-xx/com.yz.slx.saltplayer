@@ -26,10 +26,15 @@ import java.util.concurrent.atomic.AtomicLong
  * SuperLyricX [AppHookPlugin] for Salt Player (`com.salt.music`).
  *
  * Ported from SuperLyric's Salt provider:
- * - On every Salt track change (`Song` callback) the core is held briefly while the host's own
- *   lyric document is awaited.
+ * - On every Salt track change (current-song StateFlow write, plus Salt's gated `Song`
+ *   callback as an early hint) the core is held briefly while the host's own lyric document is
+ *   awaited.
  * - On lyric setup (`(LyricsDocument, String)`) the raw `sourceText` is parsed with the host
  *   parser and submitted with the real `Song` metadata, not Salt's polluted `MediaMetadata`.
+ * - The `Song` metadata is never guessed from a previous track: it comes from the cache filled
+ *   by the current track's own callbacks, or is read from Salt's current-song StateFlow. If it
+ *   still cannot be resolved the metadata is left blank so the parser uses the lyric's own
+ *   `[ti:]/[ar:]` tags.
  * - When the lyric is missing or unparseable, the track is released back to SuperLyricX core
  *   (online lookup) with a clean [com.hchen.superlyricx.plugin.api.TrackOverride] when enabled.
  */
@@ -44,10 +49,13 @@ class SaltPlayerAppHookPlugin : AppHookPlugin {
     private val songs = ConcurrentHashMap<String, SaltSongMeta>()
 
     @Volatile
-    private var latestSong: SaltSongMeta? = null
+    private var lastNotifiedSongId: String? = null
 
     @Volatile
     private var lastLyricKey: String? = null
+
+    @Volatile
+    private var anchorsRef: SaltAnchors? = null
 
     override fun onHookPackage(context: AppHookContext) {
         if (context.processName != context.packageName) {
@@ -72,6 +80,7 @@ class SaltPlayerAppHookPlugin : AppHookPlugin {
                 handleLyrics(context, sourceText, songId)
             }
         })
+        anchorsRef = anchors
         if (!anchors.install()) {
             // Do not keep core held when this plugin cannot hook the host.
             setAutoHoldPolicy(context, enabled = false)
@@ -97,11 +106,18 @@ class SaltPlayerAppHookPlugin : AppHookPlugin {
         context.logger.d("setAutoHoldPolicy enabled=$enabled returned $applied")
     }
 
+    @Synchronized
     private fun handleSong(context: AppHookContext, song: SaltSongMeta) {
-        eventSeq.incrementAndGet()
+        if (song.songId.isBlank()) return
         if (songs.size >= MAX_CACHED_SONGS) songs.clear()
         songs[song.songId] = song
-        latestSong = song
+
+        // The current-song StateFlow can report the same song more than once (setValue chaining
+        // into compare-and-set, same-song metadata refresh, or both the flow hook and Salt's
+        // early Song callback). Only the first report for a track should hold the core.
+        if (lastNotifiedSongId == song.songId) return
+        lastNotifiedSongId = song.songId
+        eventSeq.incrementAndGet()
 
         syncAutoHoldPolicy(context)
         val timeoutMs = SaltPlayerSettings.holdTimeoutMs(context.config)
@@ -119,20 +135,39 @@ class SaltPlayerAppHookPlugin : AppHookPlugin {
         if (!held) context.logger.d("holdTrack rejected for ${song.songId}")
     }
 
-    private fun handleLyrics(context: AppHookContext, sourceText: String, songId: String) {
+    private fun handleLyrics(
+        context: AppHookContext,
+        sourceText: String,
+        songId: String,
+    ) {
         val key = "$songId\u0000$sourceText"
         if (key == lastLyricKey) return
         lastLyricKey = key
 
-        val meta = songs[songId] ?: latestSong?.copy(songId = songId) ?: SaltSongMeta(songId, "", "", "", 0L)
+        var meta = songs[songId]
+        if (meta == null) {
+            // Salt's early Song callback is gated internally and can be dropped; read the
+            // host's own current-song StateFlow instead. Only accept it when it carries the
+            // same track id as the lyric document, so a late lyric can never attach the
+            // previous track's metadata.
+            val hostSong = anchorsRef?.currentSong()
+            if (hostSong != null && hostSong.songId == songId) {
+                meta = hostSong
+                handleSong(context, hostSong)
+            }
+        }
+        // If neither source has the track, leave title/artist/album blank so the parser falls
+        // back to the lyric document's own [ti:]/[ar:] tags instead of a stale track.
+        val resolved = meta ?: SaltSongMeta(songId, "", "", "", 0L)
         context.logger.d(
-            "Lyrics received: songId=$songId len=${sourceText.length} title=\"${meta.title}\" artist=\"${meta.artist}\"",
+            "Lyrics received: songId=$songId len=${sourceText.length} " +
+                "title=\"${resolved.title}\" artist=\"${resolved.artist}\" metaResolved=${meta != null}",
         )
         val seq = eventSeq.incrementAndGet()
         worker.execute {
             try {
                 if (eventSeq.get() != seq) return@execute
-                processLyrics(context, seq, sourceText, meta)
+                processLyrics(context, seq, sourceText, resolved)
             } catch (t: Throwable) {
                 context.logger.e("Lyric processing failed", t)
             }
