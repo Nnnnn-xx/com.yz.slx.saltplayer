@@ -29,10 +29,13 @@
 ./gradlew packageSlxp
 ```
 
+每次发布前必须在 `CHANGELOG.md` 中添加与 `slxp-plugin-manifest.json` 中 `version` 一致的 `## [<version>]` 小节；`./gradlew packageSlxp` 会校验该小节非空，并自动将其写入 `.slxp` 内的 `changelog.md` 以及 GitHub Release 说明（`build/outputs/slxp/release-notes.md`）。
+
 产物位于 `build/outputs/slxp/`：
 
-- `com.yz.slx.saltplayer-v1.0.0.slxp`
-- `com.yz.slx.saltplayer-v1.0.0.slxp.sha256`
+- `com.yz.slx.saltplayer-v1.0.1.slxp`
+- `com.yz.slx.saltplayer-v1.0.1.slxp.sha256`
+- `release-notes.md`
 
 在 SuperLyricX 中点击 **插件 -> 右上角 `+`（导入本地 `.slxp`）** 即可安装测试。
 
