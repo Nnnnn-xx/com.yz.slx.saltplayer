@@ -63,6 +63,7 @@ internal object SaltLyricFallback {
     private val leadTag = Regex("""^\[(ti|ar|al):(.*)]$""", RegexOption.IGNORE_CASE)
     private val leadTimestamp = Regex("""^(?:\s*\[\d{1,4}:\d{1,3}(?:[.:]\d{1,3})?])+\s*""")
     private val creditSeparator = Regex("""\s+[-–—]\s+""")
+    private val artistTokenSplitter = Regex("""[\s/、,，&＆;；+×]+""")
 
     fun titleFromLyrics(sourceText: String, artist: String): String {
         var tagTitle = ""
@@ -91,7 +92,8 @@ internal object SaltLyricFallback {
         for (rawLine in sourceText.lineSequence()) {
             val tag = leadTag.matchEntire(SaltMetadataSanitizer.clean(rawLine)) ?: continue
             if (tag.groupValues[1].equals("ar", ignoreCase = true)) {
-                return SaltMetadataSanitizer.cleanTitle(tag.groupValues[2])
+                val artist = SaltMetadataSanitizer.cleanTitle(tag.groupValues[2])
+                if (artist.isNotEmpty()) return artist
             }
         }
         return ""
@@ -99,15 +101,28 @@ internal object SaltLyricFallback {
 
     private fun titleFromCreditLine(line: String, artist: String): String {
         if (line.isEmpty()) return ""
-        val parts = line.split(creditSeparator, limit = 2)
-        if (parts.size != 2) return line
-        val left = SaltMetadataSanitizer.cleanTitle(parts[0])
-        val right = SaltMetadataSanitizer.cleanTitle(parts[1])
-        if (artist.isNotEmpty()) {
-            if (right.equals(artist, ignoreCase = true)) return left
-            if (left.equals(artist, ignoreCase = true)) return right
+        val separators = creditSeparator.findAll(line).toList()
+        if (separators.isEmpty()) return ""
+        // Prefer the rightmost credit so a title containing " - " keeps its full text.
+        val last = separators.last()
+        if (artistMatches(SaltMetadataSanitizer.cleanTitle(line.substring(last.range.last + 1)), artist)) {
+            return SaltMetadataSanitizer.cleanTitle(line.substring(0, last.range.first))
         }
-        return left.ifEmpty { right }
+        // Then the leftmost credit for artist-first files such as "artist - title - extra".
+        val first = separators.first()
+        if (artistMatches(SaltMetadataSanitizer.cleanTitle(line.substring(0, first.range.first)), artist)) {
+            return SaltMetadataSanitizer.cleanTitle(line.substring(first.range.last + 1))
+        }
+        // Without a matching known artist the order cannot be determined; do not guess.
+        return ""
+    }
+
+    private fun artistMatches(value: String, artist: String): Boolean {
+        if (value.isEmpty() || artist.isEmpty()) return false
+        if (value.equals(artist, ignoreCase = true)) return true
+        val valueTokens = value.lowercase().split(artistTokenSplitter).filterTo(HashSet()) { it.isNotEmpty() }
+        val artistTokens = artist.lowercase().split(artistTokenSplitter).filterTo(HashSet()) { it.isNotEmpty() }
+        return valueTokens.any { it in artistTokens }
     }
 }
 
